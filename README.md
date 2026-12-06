@@ -1,5 +1,5 @@
 # Everyday Dev & SysAdmin Toolkit ⚡🛠️
-### 10 Practical, Zero-Dependency Python Utilities People Search For Every Day
+## 10 Practical, Zero-Dependency Python Utilities People Search For Every Day
 
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: None](https://img.shields.io/badge/Dependencies-Zero%20(Standard%20Library)-success.svg)](https://docs.python.org/3/)
@@ -36,6 +36,13 @@ git clone https://github.com/abdelrahmanabuzed-onepice/everyday-dev-tools.git
 cd everyday-dev-tools
 
 python main_menu.py
+python main_menu.py --list --json
+python main_menu.py --run 2 "https://example.org"
+```
+
+### Run Tests
+```bash
+python -m pytest -W error -q
 ```
 
 *Or execute any standalone tool directly, for example:*
@@ -52,7 +59,11 @@ python 09_password_entropy_auditor.py "MyPassw0rd#2026"
 
 ---
 
-## 👤 Author & Maintainer
+## 👤 Author & Bilingual Summary (نبذة عربية)
 **Abdelrahman Abouzed**  
 - GitHub: [@abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)  
+- Portfolio Hub: [everyday-dev-tools Overview](https://abdelrahmanabuzed-onepice.github.io/#everyday-dev-tools)  
+- Related Tools: [100 Python Automation Arsenal](https://github.com/abdelrahmanabuzed-onepice/100-python-automation-arsenal) • [Developer Velocity Suite](https://github.com/abdelrahmanabuzed-onepice/developer-velocity-suite)  
 - Email: [abdelrahman.abuzed@gmail.com](mailto:abdelrahman.abuzed@gmail.com)
+
+**بالعربية:** مجموعة أدوات بايثون اليومية السريعة لتنظيف ملفات ويندوز بأمان، فك وتطهير روابط التصيد، استخراج نصوص ودمج ملفات PDF، فحص المنافذ، واختبار سرعة DNS بدون تبعيات معقدة.

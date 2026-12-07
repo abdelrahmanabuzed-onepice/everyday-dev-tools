@@ -63,7 +63,8 @@ def _needs_copy(src_file: str, dst_file: str) -> Tuple[bool, str]:
     if os.path.getsize(src_file) != os.path.getsize(dst_file):
         return True, ""
     src_hash = get_file_hash(src_file)
-    if src_hash != get_file_hash(dst_file):
+    dst_hash = get_file_hash(dst_file)
+    if not src_hash or not dst_hash or src_hash != dst_hash:
         return True, src_hash
     return False, src_hash
 
@@ -90,8 +91,8 @@ def run_backup(
 
     src_real = os.path.realpath(source_dir)
     dst_real = os.path.realpath(backup_dir)
-    if src_real == dst_real:
-        raise ValueError("Source and backup directories cannot be identical.")
+    if src_real == dst_real or src_real.startswith(dst_real + os.sep):
+        raise ValueError("Source directory cannot equal or reside inside the backup directory.")
 
     exclude_patterns = tuple(exclude)
     if not dry_run:
@@ -291,7 +292,9 @@ def main(argv: List[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if not result.get("error") else 1
+    if result.get("error") or (args.verify and result.get("ok") is False):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

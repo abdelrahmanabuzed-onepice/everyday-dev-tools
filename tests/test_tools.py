@@ -639,5 +639,60 @@ def test_cycle203_ssrf_port_checker_crlf_phishing_wmi_and_linux_home(monkeypatch
     assert "rt1" not in clean_cmd and "sk1" not in clean_cmd
 
 
+def test_cycle224_cleaner_reparse_pdf_uri_merge_password_bounds_and_backup_nesting(tmp_path, monkeypatch):
+    import json
+    import pytest
+
+    # 1. 01_win_turbo_cleaner: top-level reparse guard + bool days handling + user-path redaction
+    cleaner = _load_script("01_win_turbo_cleaner.py")
+    monkeypatch.setattr(cleaner, "_is_reparse_point", lambda p: p == str(tmp_path))
+    assert cleaner.get_dir_size_mb(str(tmp_path)) == 0.0
+    assert cleaner.clean_directory(str(tmp_path), dry_run=False, older_than_days=True)["items_matched"] == 0
+    monkeypatch.undo()
+    assert r"C:\Users\[REDACTED-USER]\Temp" == cleaner._scrub_user_path(r"C:\Users\abdelrahman\Temp")
+    assert "/home/[REDACTED-USER]/cache" == cleaner._scrub_user_path("/home/abdelrahman/cache")
+
+    # 2. 05_pdf_text_extractor_merger: percent-encoded dangerous URIs, IMDS URIs, XFA/GoToR, scrubbed path, overwrite guard
+    pdf_mod = _load_script("05_pdf_text_extractor_merger.py")
+    bad_pdf = tmp_path / "uri_imds.pdf"
+    bad_pdf.write_bytes(
+        b"%PDF-1.4\n1 0 obj<</Type/Page/AA<</O<</S/GoToR>>>>>>endobj\n"
+        b"2 0 obj<</S/URI/URI(java%00script:%61lert(1))>>endobj\n"
+        b"3 0 obj<</S/URI/URI(http://169.254.169.254/latest/meta-data/)>>endobj\n%%EOF"
+    )
+    info = pdf_mod.inspect_pdf_metadata(str(bad_pdf))
+    assert info["is_clean"] is False
+    assert "remote_goto" in info["risk_indicators"]
+    assert "dangerous_uri" in info["risk_indicators"]
+    assert "metadata_uri" in info["risk_indicators"]
+
+    with pytest.raises(FileNotFoundError, match=r"\[REDACTED-USER\]"):
+        pdf_mod.inspect_pdf_metadata(r"C:\Users\abdelrahman\missing_doc.pdf")
+    with pytest.raises(ValueError, match="overwrite an active input PDF"):
+        pdf_mod.merge_pdfs([str(bad_pdf)], str(bad_pdf))
+
+    # 3. 09_password_entropy_auditor: reversed keyboard sequences & strict bounds (bool / >256)
+    pwd_mod = _load_script("09_password_entropy_auditor.py")
+    assert any("9876" in w for w in pwd_mod.detect_weak_patterns("My9876Secret!"))
+    for invalid_len in (True, 3, 512):
+        with pytest.raises(ValueError):
+            pwd_mod.generate_secure_password(invalid_len)
+
+    # 4. 10_smart_file_backup: blocks src inside backup_dir + empty-hash safety + verify fail exit code 1
+    bak_mod = _load_script("10_smart_file_backup.py")
+    bak_root = tmp_path / "backups"
+    nested_src = bak_root / "proj"
+    nested_src.mkdir(parents=True)
+    with pytest.raises(ValueError, match="reside inside the backup directory"):
+        bak_mod.run_backup(str(nested_src), str(bak_root), quiet=True)
+
+    src_ok = tmp_path / "src_ok"
+    src_ok.mkdir()
+    (src_ok / "a.txt").write_text("v1", encoding="utf-8")
+    dst_empty = tmp_path / "dst_missing"
+    dst_empty.mkdir()
+    assert bak_mod.main([str(src_ok), str(dst_empty), "--verify", "--json"]) == 1
+
+
 
 

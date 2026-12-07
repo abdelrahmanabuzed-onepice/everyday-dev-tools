@@ -25,11 +25,12 @@ def detect_weak_patterns(password: str) -> list[str]:
         warnings.append("Contains common leaked/dictionary word")
     if len(password) >= 4 and len(set(password)) <= 2:
         warnings.append("Very low character diversity (repeated characters)")
-    for seq in ("0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl"):
-        for i in range(len(seq) - 3):
-            if seq[i:i + 4] in low:
-                warnings.append(f"Sequential/keyboard pattern detected ('{seq[i:i + 4]}')")
-                break
+    for base_seq in ("0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl"):
+        for seq in (base_seq, base_seq[::-1]):
+            for i in range(len(seq) - 3):
+                if seq[i:i + 4] in low:
+                    warnings.append(f"Sequential/keyboard pattern detected ('{seq[i:i + 4]}')")
+                    break
     return warnings
 
 
@@ -74,8 +75,8 @@ def calculate_entropy(password: str) -> float:
 
 
 def generate_secure_password(length: int = 16) -> str:
-    if length < 4:
-        raise ValueError("Password length must be at least 4 to include all character classes.")
+    if isinstance(length, bool) or not isinstance(length, int) or length < 4 or length > 256:
+        raise ValueError("Password length must be between 4 and 256 characters.")
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
     while True:
         pwd = "".join(secrets.choice(alphabet) for _ in range(length))

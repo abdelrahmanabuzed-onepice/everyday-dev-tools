@@ -9,11 +9,27 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
 import time
 from typing import Dict
+
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n';]+)",
+    re.IGNORECASE,
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"';<>]+)"
+)
+
+
+def _scrub_user_path(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", text)
+    return _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
 
 def _is_reparse_point(path: str) -> bool:
@@ -27,7 +43,7 @@ def _is_reparse_point(path: str) -> bool:
 
 def get_dir_size_mb(path: str) -> float:
     total_bytes = 0
-    if not os.path.exists(path):
+    if not os.path.exists(path) or _is_reparse_point(path):
         return 0.0
     for root, dirs, files in os.walk(path):
         dirs[:] = [d for d in dirs if not _is_reparse_point(os.path.join(root, d))]
@@ -43,10 +59,14 @@ def get_dir_size_mb(path: str) -> float:
 
 def clean_directory(path: str, dry_run: bool = False, older_than_days: int = 0) -> Dict[str, float | int | bool]:
     """Safely purge temp items older than `older_than_days` (or preview with `dry_run=True`)."""
-    if not os.path.exists(path):
+    if not os.path.exists(path) or _is_reparse_point(path):
         return {"freed_mb": 0.0, "items_matched": 0, "dry_run": dry_run}
 
-    cutoff = time.time() - (max(0, older_than_days) * 86400)
+    try:
+        safe_days = 0 if isinstance(older_than_days, bool) else max(0, int(older_than_days))
+    except (TypeError, ValueError):
+        safe_days = 0
+    cutoff = time.time() - (safe_days * 86400)
     before_mb = get_dir_size_mb(path)
     matched = 0
     matched_bytes = 0
@@ -57,7 +77,7 @@ def clean_directory(path: str, dry_run: bool = False, older_than_days: int = 0) 
             continue
         try:
             st = os.lstat(item_path)
-            if older_than_days > 0 and st.st_mtime > cutoff:
+            if safe_days > 0 and st.st_mtime > cutoff:
                 continue
             matched += 1
             if dry_run:
@@ -90,7 +110,7 @@ def run_cleaner(dry_run: bool = False, older_than_days: int = 1, as_json: bool =
     for name, path in targets:
         res = clean_directory(path, dry_run=dry_run, older_than_days=older_than_days)
         total_freed += float(res["freed_mb"])
-        report.append({"name": name, "path": path, **res})
+        report.append({"name": name, "path": _scrub_user_path(path), **res})
 
     if as_json:
         print(json.dumps({"dry_run": dry_run, "older_than_days": older_than_days, "total_freed_mb": round(total_freed, 2), "targets": report}, indent=2))

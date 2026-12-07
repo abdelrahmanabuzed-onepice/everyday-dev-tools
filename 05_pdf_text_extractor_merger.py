@@ -13,6 +13,8 @@ import logging
 import os
 import re
 import sys
+import tempfile
+from urllib.parse import unquote
 import zlib
 from typing import Any, Dict, List
 
@@ -26,7 +28,40 @@ _PDF_RISK_TOKENS: Dict[bytes, str] = {
     b"/Launch": "launch_action",
     b"/SubmitForm": "submit_form_action",
     b"/EmbeddedFiles": "embedded_files",
+    b"/GoToR": "remote_goto",
+    b"/GoToE": "embedded_goto",
+    b"/ImportData": "import_data",
+    b"/XFA": "xfa_forms",
+    b"/RichMedia": "rich_media",
 }
+_DANGEROUS_URI_SCHEMES = (
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "file:",
+    "ms-msdt:",
+    "ms-appinstaller:",
+    "search-ms:",
+    "smb:",
+    "cmd:",
+)
+_METADATA_URI_RE = re.compile(
+    r"(?i)(?:(?:::ffff:)?169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|fd00:ec2::254|metadata\.google\.internal|metadata\.goog|instance-data)"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n';]+)",
+    re.IGNORECASE,
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"';<>]+)"
+)
+
+
+def _scrub_path(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", text)
+    return _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
 
 def _load_pdf_backend() -> Any:
@@ -81,9 +116,10 @@ def extract_text_simple(pdf_path: str) -> str:
 
 
 def inspect_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
-    """Return PDF file size, page/stream estimates, and active-trigger security indicators."""
+    """Return PDF file size, page/stream estimates, and active-trigger / URI security indicators."""
+    safe_path = _scrub_path(pdf_path)
     if not os.path.isfile(pdf_path):
-        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+        raise FileNotFoundError(f"PDF not found: {safe_path}")
     with open(pdf_path, "rb") as f:
         data = f.read()
 
@@ -102,10 +138,18 @@ def inspect_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
         for token, label in _PDF_RISK_TOKENS.items():
             if re.search(re.escape(token) + rb"(?![A-Za-z0-9_])", blob):
                 risk_set.add(label)
+        for raw_uri_bytes in re.findall(rb'/URI\s*\(([^)]+)\)', blob):
+            raw_uri = raw_uri_bytes.decode("utf-8", errors="ignore").strip()
+            decoded_uri = unquote(raw_uri)
+            compact_uri = re.sub(r"[\s\x00-\x1f]+", "", decoded_uri).lower()
+            if any(compact_uri.startswith(scheme) for scheme in _DANGEROUS_URI_SCHEMES):
+                risk_set.add("dangerous_uri")
+            if _METADATA_URI_RE.search(decoded_uri) or _METADATA_URI_RE.search(raw_uri):
+                risk_set.add("metadata_uri")
 
     indicators = sorted(risk_set)
     return {
-        "file": pdf_path,
+        "file": safe_path,
         "size_bytes": len(data),
         "estimated_pages": pages,
         "stream_count": streams,
@@ -115,7 +159,12 @@ def inspect_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
 
 
 def merge_pdfs(input_paths: List[str], output_path: str) -> str:
-    """Merge multiple PDF files locally using pypdf or PyPDF2."""
+    """Merge multiple PDF files locally using pypdf or PyPDF2 with atomic write safety."""
+    if not input_paths:
+        raise ValueError("At least one input PDF path is required.")
+    out_real = os.path.realpath(output_path)
+    if any(os.path.realpath(p) == out_real for p in input_paths):
+        raise ValueError("Output PDF path cannot overwrite an active input PDF.")
     mod = _load_pdf_backend()
     if mod is None:
         raise RuntimeError("Merging PDFs requires `pypdf` or `PyPDF2` (`pip install pypdf`).")
@@ -124,8 +173,21 @@ def merge_pdfs(input_paths: List[str], output_path: str) -> str:
         reader = mod.PdfReader(p)
         for page in reader.pages:
             writer.add_page(page)
-    with open(output_path, "wb") as out_f:
-        writer.write(out_f)
+    out_dir = os.path.dirname(out_real) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".merge_", suffix=".pdf", dir=out_dir)
+    os.close(fd)
+    try:
+        with open(tmp_path, "wb") as out_f:
+            writer.write(out_f)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     return output_path
 
 

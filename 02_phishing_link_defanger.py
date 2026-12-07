@@ -25,6 +25,7 @@ _LOCAL_IPV4_NETS = (
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
 )
 _LOCAL_IPV6_NETS = (
     ipaddress.ip_network("::1/128"),
@@ -38,7 +39,7 @@ _IPV6_RE = re.compile(
 )
 _URL_AUTH_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@?#]+)@")
 _KV_SECRET_RE = re.compile(
-    r"(?i)(\b(?:access_token|auth_token|api[_-]?key|x-api-key|x-goog-api-key|client_secret|password|token|secret)\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;\"'&]+)"
+    r"(?i)(\b(?:access_token|refresh_token|auth_token|api[_-]?key|x-api-key|x-goog-api-key|client_secret|secret_key|password|token|secret)\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;\"'&]+)"
 )
 _TOKEN_RE = re.compile(
     r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
@@ -52,15 +53,23 @@ _TOKEN_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16})\b"
 )
+_WIN_USER_PATH_RE = re.compile(
+    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!(?:Public|All\s+Users|Default(?:\s+User)?|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"'&]+)"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n&]+)"
+)
 
 
 def _redact_secrets_and_ips(text: str) -> str:
-    """Scrub URL auth credentials, query/KV secrets, modern API tokens, and public IPv4/IPv6 literals."""
+    """Scrub URL auth credentials, query/KV secrets, modern API tokens, paths, and public IPv4/IPv6 literals."""
     if not text:
         return text
     cleaned = _URL_AUTH_RE.sub(r"\1[REDACTED-SECRET]@", text)
     cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
     def _sub_v4(match: re.Match[str]) -> str:
         raw_ip = match.group(1)
@@ -115,6 +124,9 @@ def analyze_and_defang_url(url: str) -> Dict[str, Any]:
     parsed = urlparse(raw if "://" in raw else "http://" + raw)
     domain = parsed.netloc or parsed.path.split("/")[0]
     hostname = (parsed.hostname or domain.split(":")[0]).lower()
+
+    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in raw.lower() or "%0a" in raw.lower() or "%00" in raw.lower():
+        flags.append("Contains CRLF or control-character injection payload")
 
     if "@" in (parsed.netloc or ""):
         flags.append("Contains '@' in authority (credential injection / redirect trick)")

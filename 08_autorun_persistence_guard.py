@@ -50,7 +50,7 @@ _BEARER_RE = re.compile(
     r"[A-Za-z0-9._\-+/=]+"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|client_secret|access_token|auth_token|password|passwd|pwd|secret|token|auth)[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|client_secret|secret_key|access_token|refresh_token|auth_token|password|passwd|pwd|secret|token|auth)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _TOKEN_RE = re.compile(
@@ -70,10 +70,14 @@ _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
     re.IGNORECASE,
 )
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
+)
 
 _SUSPICIOUS_AUTORUN_RULES = (
-    ("lsass_or_credential_dump", re.compile(r"(?i)(?:procdump(?:64)?(?:\.exe)?\b[^\r\n]*\blsass|rundll32(?:\.exe)?\b[^\r\n]*comsvcs\.dll[^\r\n]*minidump|sekurlsa::|\bmimikatz\b|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b)")),
-    ("defender_or_shadow_tamper", re.compile(r"(?i)\b(?:Set-MpPreference\s+.*-Disable(?:Realtime|Behavior|IOAV)Monitoring|Add-MpPreference\s+.*-Exclusion(?:Path|Process)|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no)")),
+    ("lsass_or_credential_dump", re.compile(r"(?i)(?:procdump(?:64)?(?:\.exe)?\b[^\r\n]*\blsass|rundll32(?:\.exe)?\b[^\r\n]*comsvcs\.dll[^\r\n]*minidump|sekurlsa::|\bmimikatz\b|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b|ntdsutil(?:\.exe)?\b[^\r\n]*\bifm\b|vssadmin(?:\.exe)?\s+create\s+shadow\b)")),
+    ("defender_or_shadow_tamper", re.compile(r"(?i)\b(?:Set-MpPreference\s+.*-Disable(?:Realtime|Behavior|IOAV)Monitoring|Add-MpPreference\s+.*-Exclusion(?:Path|Process)|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no|wevtutil(?:\.exe)?\s+(?:cl|clear-log)\b|Clear-EventLog\b|netsh(?:\.exe)?\s+advfirewall\s+set\s+[^\r\n]*state\s+off)")),
+    ("wmi_persistence", re.compile(r"(?i)\b(?:__EventFilter|CommandLineEventConsumer|ActiveScriptEventConsumer|__FilterToConsumerBinding)\b")),
     ("encoded_or_bypass_powershell", re.compile(r"(?i)(?:powershell|pwsh).*(-enc|-encodedcommand|bypass|hidden|iex|invoke-expression|irm|iwr|invoke-restmethod|invoke-webrequest|frombase64string|downloadstring)")),
     ("temp_or_public_path", re.compile(r"(?i)(\\temp\\|\\users\\public\\|\\appdata\\local\\temp\\|\\programdata\\)")),
     ("script_host_persistence", re.compile(r"(?i)\b(wscript|cscript|mshta|regsvr32|rundll32)(?:\.exe)?\b|\.(?:hta|vbs|vbe|ps1)\b")),
@@ -93,6 +97,7 @@ def _sanitize_command(text: str) -> str:
     cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
     def _sub_v4(match: re.Match[str]) -> str:
         cand = match.group(1)

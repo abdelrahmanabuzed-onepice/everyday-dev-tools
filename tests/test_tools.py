@@ -596,5 +596,48 @@ def test_autorun_lsass_defender_tamper_ipv6_and_phishing_ipv6_kv():
     assert "gho_testtoken1234" not in res["original"]
 
 
+def test_cycle203_ssrf_port_checker_crlf_phishing_wmi_and_linux_home(monkeypatch):
+    import socket
+    import pytest
+
+    port_mod = _load_script("06_port_pulse_checker.py")
+    assert "2001:4860:4860::8888" not in port_mod.redact_public_ips("peer=2001:4860:4860::8888")
+    assert "[REDACTED-IP]" in port_mod.redact_public_ips("peer=2001:4860:4860::8888")
+    assert "0.0.0.0" in port_mod.redact_public_ips("bind=0.0.0.0")
+    assert "::" in port_mod.redact_public_ips("bind6=::")
+
+    for bad in ("169.254.169.254", "[fd00:ec2::254]", "0.0.0.0", "metadata.google.internal", "svc.onion", "host\r\nBad"):
+        with pytest.raises(ValueError):
+            port_mod.probe_ports_detailed(bad, ports={80: "HTTP"}, timeout=0.2)
+        with pytest.raises(ValueError):
+            port_mod.check_port_latency(bad, 80, timeout=0.2)
+
+    monkeypatch.setattr(
+        port_mod.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    with pytest.raises(ValueError, match="Blocked"):
+        port_mod.probe_ports_detailed("rebind.example.org", ports={80: "HTTP"}, timeout=0.2)
+    monkeypatch.undo()
+
+    phish = _load_script("02_phishing_link_defanger.py")
+    crlf_res = phish.analyze_and_defang_url("https://example.com/%0d%0aSet-Cookie:a=1?refresh_token=rt_sec&log=/home/abdelrahman/x&bind=0.0.0.0")
+    assert any("CRLF" in f for f in crlf_res["suspicious_flags"])
+    assert "rt_sec" not in crlf_res["original"]
+    assert "abdelrahman" not in crlf_res["original"]
+    assert "0.0.0.0" in crlf_res["original"]
+
+    auto = _load_script("08_autorun_persistence_guard.py")
+    assert "wmi_persistence" in auto.flag_suspicious_autorun("New-CimInstance __FilterToConsumerBinding CommandLineEventConsumer")
+    assert "defender_or_shadow_tamper" in auto.flag_suspicious_autorun("wevtutil cl Security & netsh advfirewall set allprofiles state off")
+    assert "lsass_or_credential_dump" in auto.flag_suspicious_autorun("ntdsutil.exe 'ac i ntds' ifm create full /home/abdelrahman/ntds")
+    clean_cmd = auto._sanitize_command("home=/home/abdelrahman/x refresh_token=rt1 secret_key=sk1")
+    assert auto._sanitize_command(clean_cmd) == clean_cmd
+    assert "/home/[REDACTED-USER]/x" in clean_cmd
+    assert "abdelrahman" not in clean_cmd
+    assert "rt1" not in clean_cmd and "sk1" not in clean_cmd
+
+
 
 

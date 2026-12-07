@@ -5,6 +5,8 @@ and strict [REDACTED-IP] privacy masking.
 Author: Abdelrahman Abouzed
 """
 
+from __future__ import annotations
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ipaddress
@@ -37,13 +39,25 @@ COMMON_PORTS: Dict[int, str] = {
 }
 
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])(?:[A-Fa-f0-9]{0,4}:){2,7}(?:[A-Fa-f0-9]{0,4}|(?:\d{1,3}\.){3}\d{1,3})(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9_:])"
+)
 _LOCAL_IPV4_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
 )
+_LOCAL_IPV6_NETS = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_IMDS_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "metadata"})
+_IMDS_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
 
 _HIGH_RISK_PORTS: Dict[int, str] = {
     21: "Plaintext FTP credentials",
@@ -63,21 +77,76 @@ _MEDIUM_RISK_PORTS: Dict[int, str] = {
 
 
 def redact_public_ips(text: str) -> str:
-    """Replace non-local IPv4 addresses with [REDACTED-IP] while preserving RFC1918/loopback."""
+    """Replace non-local IPv4/IPv6 addresses with [REDACTED-IP] while preserving RFC1918/loopback/unspecified."""
     if not text:
         return text
 
-    def _sub(match: re.Match[str]) -> str:
+    def _sub_v4(match: re.Match[str]) -> str:
         raw_ip = match.group(0)
         try:
-            addr = ipaddress.ip_address(raw_ip)
-            if isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _LOCAL_IPV4_NETS):
+            addr = ipaddress.IPv4Address(raw_ip)
+            if any(addr in net for net in _LOCAL_IPV4_NETS):
                 return raw_ip
         except ValueError:
             return raw_ip
         return "[REDACTED-IP]"
 
-    return _IPV4_RE.sub(_sub, text)
+    def _sub_v6(match: re.Match[str]) -> str:
+        raw_ip = match.group(0)
+        bare = raw_ip.split("%", 1)[0]
+        try:
+            addr = ipaddress.IPv6Address(bare)
+        except ValueError:
+            return raw_ip
+        if addr.ipv4_mapped is not None:
+            return raw_ip if any(addr.ipv4_mapped in net for net in _LOCAL_IPV4_NETS) else "[REDACTED-IP]"
+        return raw_ip if any(addr in net for net in _LOCAL_IPV6_NETS) else "[REDACTED-IP]"
+
+    cleaned = _IPV6_RE.sub(_sub_v6, text)
+    return _IPV4_RE.sub(_sub_v4, cleaned)
+
+
+def validate_scan_target(host: str) -> str:
+    """Reject CRLF/NUL control chars, cloud IMDS metadata targets, unspecified IPs, and IMDS DNS rebinding."""
+    raw = host or ""
+    low_raw = raw.lower()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        raise ValueError("Target host contains forbidden control characters")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Target host cannot be empty")
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    low = unbracketed.rstrip(".").lower()
+    if not low or low in _IMDS_HOSTS or low.endswith((".internal", ".onion")):
+        raise ValueError(f"Blocked restricted metadata/internal host: {redact_public_ips(low)}")
+
+    def _check_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None:
+            addr = mapped
+        if str(addr) in _IMDS_IPS or addr.is_link_local or addr.is_unspecified:
+            raise ValueError(f"Blocked metadata/link-local/unspecified target IP: {redact_public_ips(str(addr))}")
+
+    lit = low.split("%", 1)[0]
+    try:
+        _check_addr(ipaddress.ip_address(lit))
+        return unbracketed
+    except ValueError as exc:
+        if "Blocked " in str(exc):
+            raise
+
+    try:
+        infos = socket.getaddrinfo(unbracketed, None, type=socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            _check_addr(ipaddress.ip_address(raw_ip))
+        except ValueError as exc:
+            if "Blocked " in str(exc):
+                raise
+    return unbracketed
 
 
 def classify_port_risk(port: int) -> Tuple[str, str]:
@@ -153,7 +222,8 @@ def _probe_single_port(
 
 def check_port_latency(host: str, port: int, timeout: float = 1.5) -> Optional[float]:
     """Return TCP connect latency in ms if open, otherwise None."""
-    probe = _probe_single_port(host, port, timeout=timeout, grab_banner=False)
+    clean_host = validate_scan_target(host)
+    probe = _probe_single_port(clean_host, port, timeout=timeout, grab_banner=False)
     return probe["latency_ms"]
 
 
@@ -169,11 +239,12 @@ def probe_ports_detailed(
     grab_banner: bool = False,
 ) -> Dict[str, Any]:
     """Concurrently probe target ports and return redacted detailed telemetry & risk findings."""
+    clean_host = validate_scan_target(host)
     target_ports = ports or COMMON_PORTS
     results: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(target_ports)))) as pool:
         futs = {
-            pool.submit(_probe_single_port, host, p, timeout, grab_banner): p
+            pool.submit(_probe_single_port, clean_host, p, timeout, grab_banner): p
             for p in target_ports
         }
         for fut in as_completed(futs):

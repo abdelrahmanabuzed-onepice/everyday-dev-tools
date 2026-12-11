@@ -17,6 +17,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 from typing import Any, Dict, Iterable, List, Tuple
 
 logger = logging.getLogger("everyday_dev_tools.backup")
@@ -24,16 +25,46 @@ logger = logging.getLogger("everyday_dev_tools.backup")
 DEFAULT_EXCLUDES: Tuple[str, ...] = (".git", "__pycache__", "node_modules", ".pytest_cache")
 
 
-def _is_reparse_or_symlink(path: str) -> bool:
-    """Return True if path is a symlink or Windows NTFS reparse point/junction."""
+def _is_reparse_or_symlink(path: object) -> bool:
+    """Return True (fail-closed on invalid/blank/control/OSError paths) if path is a symlink or NTFS junction."""
+    if not isinstance(path, str) or not path.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return True
     try:
-        st = os.lstat(path)
+        if os.path.islink(path):
+            return True
     except OSError:
         return True
-    if stat.S_ISLNK(st.st_mode):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(getattr(st, "st_mode", 0)):
         return True
     file_attrs = getattr(st, "st_file_attributes", 0)
-    return bool(file_attrs & 0x400)
+    if file_attrs & 0x400:
+        tag = getattr(st, "st_reparse_tag", 0)
+        return tag in (0, 0xA0000003, 0xA000000C)
+    return False
+
+
+def _has_reparse_ancestor(path: str) -> bool:
+    """Return True if *path* or any non-root ancestor directory is a symlink or NTFS junction."""
+    if not isinstance(path, str) or not path.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return True
+    try:
+        cur = os.path.abspath(path)
+    except (OSError, ValueError):
+        return True
+    while True:
+        parent = os.path.dirname(cur)
+        if not cur or parent == cur:
+            break
+        if _is_reparse_or_symlink(cur):
+            return True
+        cur = parent
+    return False
 
 
 def get_file_hash(filepath: str) -> str:
@@ -76,6 +107,20 @@ def run_backup(
     exclude: Iterable[str] = (),
     quiet: bool = False,
 ) -> Dict[str, Any]:
+    if (
+        not isinstance(source_dir, str)
+        or not isinstance(backup_dir, str)
+        or any(ord(c) < 32 or ord(c) == 127 for c in source_dir)
+        or any(ord(c) < 32 or ord(c) == 127 for c in backup_dir)
+    ):
+        raise ValueError("Source and backup directories must be clean non-control strings.")
+    if (
+        _is_reparse_or_symlink(source_dir)
+        or _is_reparse_or_symlink(backup_dir)
+        or _has_reparse_ancestor(source_dir)
+        or _has_reparse_ancestor(backup_dir)
+    ):
+        raise ValueError("Source and backup roots cannot be symlinks or NTFS junctions.")
     if not os.path.isdir(source_dir):
         if not quiet:
             print(f"Source directory not found: {source_dir}")
@@ -158,13 +203,25 @@ def run_backup(
                     planned_files.append(rel_file)
                     continue
 
+                if _is_reparse_or_symlink(target_root) or _is_reparse_or_symlink(dst_file) or _has_reparse_ancestor(dst_file):
+                    reparse_skipped += 1
+                    continue
                 os.makedirs(target_root, exist_ok=True)
+                if _is_reparse_or_symlink(target_root) or _has_reparse_ancestor(dst_file):
+                    reparse_skipped += 1
+                    continue
                 if not src_hash:
                     src_hash = get_file_hash(src_file)
-                tmp_dst = f"{dst_file}.tmp_backup"
+                tmp_fd, tmp_dst = tempfile.mkstemp(prefix=".bak_", suffix=".tmp", dir=target_root)
+                os.close(tmp_fd)
                 try:
                     shutil.copy2(src_file, tmp_dst)
                     dst_hash = get_file_hash(tmp_dst)
+                    if _is_reparse_or_symlink(dst_file) or _has_reparse_ancestor(dst_file):
+                        if os.path.exists(tmp_dst):
+                            os.remove(tmp_dst)
+                        reparse_skipped += 1
+                        continue
                     if src_hash and dst_hash == src_hash:
                         os.replace(tmp_dst, dst_file)
                         if not quiet:
@@ -178,12 +235,14 @@ def run_backup(
                         if not quiet:
                             print(f"  [!] Hash Mismatch: {rel_file}")
                         verified_failed += 1
-                except OSError as exc:
+                except BaseException as exc:
                     if os.path.exists(tmp_dst):
                         try:
                             os.remove(tmp_dst)
                         except OSError:
                             pass
+                    if not isinstance(exc, OSError):
+                        raise
                     logger.debug("Backup copy error for %s: %s", rel_file, exc)
                     verified_failed += 1
             else:
@@ -217,6 +276,20 @@ def verify_backup(
     quiet: bool = False,
 ) -> Dict[str, Any]:
     """Audit an existing backup folder against source_dir using SHA-256 without modifying disk."""
+    if (
+        not isinstance(source_dir, str)
+        or not isinstance(backup_dir, str)
+        or any(ord(c) < 32 or ord(c) == 127 for c in source_dir)
+        or any(ord(c) < 32 or ord(c) == 127 for c in backup_dir)
+    ):
+        raise ValueError("Source and backup directories must be clean non-control strings.")
+    if (
+        _is_reparse_or_symlink(source_dir)
+        or _is_reparse_or_symlink(backup_dir)
+        or _has_reparse_ancestor(source_dir)
+        or _has_reparse_ancestor(backup_dir)
+    ):
+        raise ValueError("Source and backup roots cannot be symlinks or NTFS junctions.")
     if not os.path.isdir(source_dir) or not os.path.isdir(backup_dir):
         return {
             "ok": False,

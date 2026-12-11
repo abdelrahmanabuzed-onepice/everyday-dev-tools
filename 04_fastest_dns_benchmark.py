@@ -24,12 +24,76 @@ DNS_SERVERS: List[Tuple[str, str]] = [
 ]
 
 
+_DNS_BLOCKED_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "168.63.129.16",
+    "192.0.0.192",
+    "fd00:ec2::254",
+}
+_DNS_BLOCKED_SUFFIXES = (".local", ".internal", ".localdomain", ".onion", ".home.arpa", ".lan", ".arpa", ".invalid")
+
+
+def _validate_dns_target_and_args(ip: str, port: int, runs: int, timeout: float) -> str:
+    """Validate DNS server target and benchmark options against SSRF/IMDS and invalid numeric args."""
+    import ipaddress
+    import math
+
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid DNS port (expected int 1..65535): {port!r}")
+    if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
+        raise ValueError(f"Invalid DNS benchmark run count (expected int >= 1): {runs!r}")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ValueError(f"Invalid DNS timeout (expected positive finite seconds): {timeout!r}")
+
+    raw = ip if isinstance(ip, str) else ""
+    low_raw = raw.lower()
+    if any(ch in raw for ch in ("\r", "\n", "\x00", "\t")) or any(
+        tok in low_raw for tok in ("%0d", "%0a", "%00", "%09")
+    ):
+        raise ValueError("DNS target contains forbidden control characters")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("DNS target cannot be empty")
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    if any(ch.isspace() for ch in unbracketed):
+        raise ValueError("DNS target contains forbidden whitespace")
+    low = unbracketed.rstrip(".").lower()
+    if not low or low in _DNS_BLOCKED_HOSTS or low.endswith(_DNS_BLOCKED_SUFFIXES):
+        raise ValueError("Blocked restricted metadata or internal DNS target")
+
+    try:
+        ip_obj = ipaddress.ip_address(unbracketed.split("%", 1)[0])
+    except ValueError:
+        return cleaned
+
+    ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        raise ValueError("Blocked link-local, unspecified, or multicast DNS target")
+    if str(ip_obj) in ("100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254"):
+        raise ValueError("Blocked restricted cloud metadata DNS target")
+    return cleaned
+
+
 def test_dns_latency(ip: str, port: int = 53, runs: int = 3, timeout: float = 2.0) -> float:
+    clean_ip = _validate_dns_target_and_args(ip, port=port, runs=runs, timeout=timeout)
     latencies = []
     for _ in range(runs):
         start = time.time()
         try:
-            with socket.create_connection((ip, port), timeout=timeout):
+            with socket.create_connection((clean_ip, port), timeout=timeout):
                 lat = (time.time() - start) * 1000.0
                 latencies.append(lat)
         except Exception:
@@ -48,7 +112,15 @@ def benchmark_servers(
     timeout: float = 2.0,
 ) -> list[dict]:
     """Benchmark DNS servers concurrently and return sorted results."""
+    if servers is not None and (isinstance(servers, (str, bytes)) or not isinstance(servers, (list, tuple))):
+        raise ValueError("servers must be a list or tuple of (name, host) pairs.")
     targets = servers if servers is not None else DNS_SERVERS
+    _validate_dns_target_and_args("127.0.0.1", port=port, runs=runs, timeout=timeout)
+    validated_targets = [
+        (name, _validate_dns_target_and_args(ip, port=port, runs=runs, timeout=timeout))
+        for name, ip in targets
+    ]
+    targets = validated_targets
 
     def _probe(item: Tuple[str, str]) -> dict:
         name, ip = item

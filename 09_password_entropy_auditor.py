@@ -17,15 +17,21 @@ COMMON_WEAK_WORDS = {
 }
 
 
+_LEET_TRANS = str.maketrans("@013$!457", "aoiesiast")
+
+
 def detect_weak_patterns(password: str) -> list[str]:
-    """Detect common password patterns that reduce real-world crack resistance."""
+    """Detect common password patterns (incl. leetspeak & bottom QWERTY row walks) that reduce crack resistance."""
+    if not isinstance(password, str):
+        raise ValueError("password must be a string.")
     warnings: list[str] = []
     low = password.lower()
-    if any(w in low for w in COMMON_WEAK_WORDS):
+    leet_low = low.translate(_LEET_TRANS)
+    if any(w in low or w in leet_low for w in COMMON_WEAK_WORDS):
         warnings.append("Contains common leaked/dictionary word")
     if len(password) >= 4 and len(set(password)) <= 2:
         warnings.append("Very low character diversity (repeated characters)")
-    for base_seq in ("0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl"):
+    for base_seq in ("0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "zxcvbnm"):
         for seq in (base_seq, base_seq[::-1]):
             for i in range(len(seq) - 3):
                 if seq[i:i + 4] in low:
@@ -61,6 +67,8 @@ def evaluate_password(password: str) -> dict:
 
 def calculate_entropy(password: str) -> float:
     """Calculates Shannon entropy in bits per character."""
+    if not isinstance(password, str):
+        raise ValueError("password must be a string.")
     if not password:
         return 0.0
     freq = {}

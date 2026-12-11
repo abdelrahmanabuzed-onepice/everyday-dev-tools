@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 from typing import Any, Dict, List
 
 CATEGORIES = {
@@ -25,13 +26,23 @@ CATEGORIES = {
 
 
 def _is_reparse_or_symlink(path: str) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    if os.path.islink(path):
+        return True
     try:
         st = os.lstat(path)
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & 0x400:
+        tag = getattr(st, "st_reparse_tag", 0)
+        return tag in (0, 0xA0000003, 0xA000000C)
+    return False
 
 
 def _is_within_root(path: str, root_real: str) -> bool:
@@ -55,6 +66,10 @@ def _unique_dest_path(dest_dir: str, filename: str) -> str:
 
 
 def organize_folder(folder_path: str, dry_run: bool = False, quiet: bool = False) -> Dict[str, Any]:
+    if not isinstance(folder_path, str) or not folder_path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in folder_path):
+        raise ValueError("Invalid folder path.")
+    if _is_reparse_or_symlink(folder_path):
+        raise ValueError("Refusing symlink or NTFS junction root folder.")
     if not os.path.isdir(folder_path):
         if not quiet:
             print(f"Error: {folder_path} is not a valid directory.")
@@ -98,8 +113,21 @@ def organize_folder(folder_path: str, dry_run: bool = False, quiet: bool = False
 
     if not dry_run and moves:
         manifest_path = os.path.join(folder_path, ".sort_manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as mf:
-            json.dump(moves, mf, indent=2, ensure_ascii=False)
+        if _is_reparse_or_symlink(manifest_path):
+            raise ValueError("Refusing symlink .sort_manifest.json destination.")
+        fd, tmp_manifest = tempfile.mkstemp(prefix=".sort_", suffix=".tmp", dir=folder_path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as mf:
+                json.dump(moves, mf, indent=2, ensure_ascii=False)
+                mf.flush()
+                os.fsync(mf.fileno())
+            os.replace(tmp_manifest, manifest_path)
+        except Exception:
+            try:
+                os.unlink(tmp_manifest)
+            except OSError:
+                pass
+            raise
 
     if not quiet:
         print(f"\n[+] Total items sorted: {moved_count}\n")
@@ -108,13 +136,21 @@ def organize_folder(folder_path: str, dry_run: bool = False, quiet: bool = False
 
 def undo_sort(folder_path: str) -> Dict[str, Any]:
     """Revert the most recent organize_folder() run safely using .sort_manifest.json."""
+    if not isinstance(folder_path, str) or not folder_path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in folder_path):
+        raise ValueError("Invalid folder path.")
+    if _is_reparse_or_symlink(folder_path):
+        raise ValueError("Refusing symlink or NTFS junction root folder.")
     root_real = os.path.realpath(folder_path)
     manifest_path = os.path.join(folder_path, ".sort_manifest.json")
+    if _is_reparse_or_symlink(manifest_path):
+        raise ValueError("Refusing symlink .sort_manifest.json file.")
     if not os.path.isfile(manifest_path):
         return {"restored": 0, "skipped_unsafe": 0, "error": "No .sort_manifest.json found"}
 
     with open(manifest_path, "r", encoding="utf-8") as mf:
         moves = json.load(mf)
+    if not isinstance(moves, list):
+        raise ValueError("Corrupted .sort_manifest.json: expected a JSON array of move records.")
 
     restored = 0
     skipped_unsafe = 0

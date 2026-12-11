@@ -17,15 +17,19 @@ import time
 from typing import Dict
 
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n';]+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|<USER>|\[REDACTED-USER\])(?:[\\/\]}\"',;\s]|$))([^\\/:*?\"<>|\r\n';\]\},]+)",
     re.IGNORECASE,
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"';<>]+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$|[\]}\",;'\s]))([^/\r\n\s\"';<>\]\},]+)"
 )
 
 
 def _scrub_user_path(text: str) -> str:
+    if not isinstance(text, str):
+        if text is None:
+            return ""
+        text = str(text)
     if not text:
         return ""
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", text)
@@ -33,17 +37,46 @@ def _scrub_user_path(text: str) -> str:
 
 
 def _is_reparse_point(path: str) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    if os.path.islink(path):
+        return True
     try:
         st = os.lstat(path)
+        if stat.S_ISLNK(getattr(st, "st_mode", 0)):
+            return True
         attrs = getattr(st, "st_file_attributes", 0)
-        return os.path.islink(path) or bool(attrs & 0x400)
+        if attrs & 0x400:
+            tag = getattr(st, "st_reparse_tag", 0)
+            return tag in (0, 0xA0000003, 0xA000000C)
+        return False
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
 
 
+def _has_reparse_ancestor(path: str) -> bool:
+    """Return True if *path* or any non-root ancestor directory is a symlink or NTFS junction."""
+    if not isinstance(path, str) or not path.strip():
+        return True
+    try:
+        cur = os.path.abspath(path)
+    except (OSError, ValueError):
+        return True
+    while True:
+        parent = os.path.dirname(cur)
+        if not cur or parent == cur:
+            break
+        if _is_reparse_point(cur):
+            return True
+        cur = parent
+    return False
+
+
 def get_dir_size_mb(path: str) -> float:
     total_bytes = 0
-    if not os.path.exists(path) or _is_reparse_point(path):
+    if not isinstance(path, str) or not os.path.exists(path) or _has_reparse_ancestor(path):
         return 0.0
     for root, dirs, files in os.walk(path):
         dirs[:] = [d for d in dirs if not _is_reparse_point(os.path.join(root, d))]
@@ -59,7 +92,7 @@ def get_dir_size_mb(path: str) -> float:
 
 def clean_directory(path: str, dry_run: bool = False, older_than_days: int = 0) -> Dict[str, float | int | bool]:
     """Safely purge temp items older than `older_than_days` (or preview with `dry_run=True`)."""
-    if not os.path.exists(path) or _is_reparse_point(path):
+    if not isinstance(path, str) or not os.path.exists(path) or _has_reparse_ancestor(path):
         return {"freed_mb": 0.0, "items_matched": 0, "dry_run": dry_run}
 
     try:
@@ -87,7 +120,7 @@ def clean_directory(path: str, dry_run: bool = False, older_than_days: int = 0) 
                     matched_bytes += st.st_size
                 continue
             if stat.S_ISDIR(st.st_mode):
-                shutil.rmtree(item_path, ignore_errors=True)
+                _remove_tree_no_reparse(item_path)
             else:
                 os.unlink(item_path)
         except OSError:
@@ -100,7 +133,63 @@ def clean_directory(path: str, dry_run: bool = False, older_than_days: int = 0) 
     return {"freed_mb": round(max(0.0, before_mb - after_mb), 2), "items_matched": matched, "dry_run": False}
 
 
+def _remove_tree_no_reparse(tree_path: str) -> None:
+    """Recursively remove a directory tree without following nested junctions or symlinks."""
+    try:
+        st = os.lstat(tree_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or (
+        bool(getattr(st, "st_file_attributes", 0) & 0x400)
+        and getattr(st, "st_reparse_tag", 0) in (0, 0xA0000003, 0xA000000C)
+    ):
+        try:
+            os.unlink(tree_path)
+        except OSError:
+            try:
+                os.rmdir(tree_path)
+            except OSError:
+                pass
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(tree_path)
+        except OSError:
+            pass
+        return
+    try:
+        with os.scandir(tree_path) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            child_st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        is_reparse = stat.S_ISLNK(child_st.st_mode) or (
+            bool(getattr(child_st, "st_file_attributes", 0) & 0x400)
+            and getattr(child_st, "st_reparse_tag", 0) in (0, 0xA0000003, 0xA000000C)
+        )
+        if is_reparse or not stat.S_ISDIR(child_st.st_mode):
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                try:
+                    os.rmdir(entry.path)
+                except OSError:
+                    pass
+        else:
+            _remove_tree_no_reparse(entry.path)
+    try:
+        os.rmdir(tree_path)
+    except OSError:
+        pass
+
+
 def run_cleaner(dry_run: bool = False, older_than_days: int = 1, as_json: bool = False):
+    if isinstance(older_than_days, bool) or older_than_days < 0:
+        raise ValueError("older_than_days must be a non-negative integer")
     targets = [
         ("User Temp Directory", tempfile.gettempdir()),
         ("Windows Temp", r"C:\Windows\Temp"),
